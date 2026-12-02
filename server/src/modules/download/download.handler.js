@@ -111,15 +111,32 @@ export default async function downloadHandler(c) {
 }
 
 /**
+ * Search Nyaa RSS for a matching .torrent download URL
+ */
+async function findNyaaTorrentUrl(query) {
+  const nyaaUrl = `https://nyaa.si/?page=rss&c=1_2&q=${encodeURIComponent(query)}`;
+  const res = await fetch(nyaaUrl, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) return '';
+  const xml = await res.text();
+  const linkMatch = xml.match(/<link>(https:\/\/nyaa\.si\/download\/\d+\.torrent)<\/link>/);
+  return linkMatch ? linkMatch[1] : '';
+}
+
+/**
  * 1-Click Direct File Download Handler
  * Streams the .torrent file directly to the client with attachment header
  */
 export async function downloadFileHandler(c) {
   const title = c.req.query('title') || '';
+  const romaji = c.req.query('romaji') || '';
   const episode = c.req.query('episode') || '1';
   const epNum = parseInt(episode, 10) || 1;
   const epPad = epNum < 10 ? `0${epNum}` : `${epNum}`;
   const cleanTitle = (title || '').replace(/[\\/:*?"<>|]/g, '').trim() || 'Anime';
+  const cleanRomaji = (romaji || '').replace(/[\\/:*?"<>|]/g, '').trim();
   const filename = `${cleanTitle.replace(/\s+/g, '_')}_Ep_${epNum}.torrent`;
 
   try {
@@ -129,17 +146,18 @@ export async function downloadFileHandler(c) {
     if (cached?.data?.torrents?.[0]?.torrentUrl) {
       torrentUrl = cached.data.torrents[0].torrentUrl;
     } else {
-      const nyaaUrl = `https://nyaa.si/?page=rss&c=1_2&q=${encodeURIComponent(cleanTitle + ' ' + epPad)}`;
-      const res = await fetch(nyaaUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-        signal: AbortSignal.timeout(4000),
-      });
-      if (res.ok) {
-        const xml = await res.text();
-        const linkMatch = xml.match(/<link>(https:\/\/nyaa\.si\/download\/\d+\.torrent)<\/link>/);
-        if (linkMatch) {
-          torrentUrl = linkMatch[1];
-        }
+      const queries = [`${cleanTitle} ${epPad}`];
+      const simplifiedTitle = cleanTitle.replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (simplifiedTitle && simplifiedTitle !== cleanTitle) {
+        queries.push(`${simplifiedTitle} ${epPad}`);
+      }
+      if (cleanRomaji && cleanRomaji.toLowerCase() !== cleanTitle.toLowerCase()) {
+        queries.push(`${cleanRomaji} ${epPad}`);
+      }
+
+      for (const q of queries) {
+        torrentUrl = await findNyaaTorrentUrl(q);
+        if (torrentUrl) break;
       }
     }
 
