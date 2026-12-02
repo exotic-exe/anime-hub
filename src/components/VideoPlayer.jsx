@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { isSafeUrl } from '../utils/sanitize';
 import { recordPlayerInteraction, markInternalNavigation } from '../utils/antiRedirect';
+import { shouldPrebufferNext } from '../utils/streamPreloader';
 import {
   AlertCircle,
   RefreshCw,
@@ -84,9 +85,34 @@ export default function VideoPlayer({
   const durationRef = useRef(0);
   const lastProgressTimeRef = useRef(Date.now());
   const errorVerificationTimerRef = useRef(null);
+  const autoRecoveryDoneRef = useRef(false);
+  const prevEpisodeKeyRef = useRef('');
+  const onEndedRef = useRef(onEnded);
+  const onFallbackRef = useRef(onFallbackToIframe);
+
+  useEffect(() => {
+    onEndedRef.current = onEnded;
+  }, [onEnded]);
+
+  useEffect(() => {
+    onFallbackRef.current = onFallbackToIframe;
+  }, [onFallbackToIframe]);
 
   // Sync state when props change
   useEffect(() => {
+    let epKey = url || '';
+    if (iframe) {
+      try {
+        epKey = new URL(iframe, window.location.origin).pathname;
+      } catch (_) {
+        epKey = iframe.split('?')[0];
+      }
+    }
+    if (epKey !== prevEpisodeKeyRef.current) {
+      prevEpisodeKeyRef.current = epKey;
+      autoRecoveryDoneRef.current = false;
+    }
+
     setActiveUrl(url);
     setActiveIframe(iframe);
     setPlaybackError(null);
@@ -190,6 +216,7 @@ export default function VideoPlayer({
         setIframePlaying(true);
         setPlaybackError(null);
         setIsReconnecting(false);
+        lastProgressTimeRef.current = Date.now();
         if (errorVerificationTimerRef.current) {
           clearTimeout(errorVerificationTimerRef.current);
           errorVerificationTimerRef.current = null;
@@ -200,7 +227,7 @@ export default function VideoPlayer({
         setIframePlaying(false);
       } else if (data.event === 'ended') {
         setIframePlaying(false);
-        if (typeof onEnded === 'function') onEnded();
+        if (typeof onEndedRef.current === 'function') onEndedRef.current();
       } else if (data.event === 'progress') {
         setIframeStarted(true);
         setIframePlaying(true);
@@ -215,7 +242,7 @@ export default function VideoPlayer({
 
         if (typeof data.data?.currentTime === 'number') {
           currentTimeRef.current = data.data.currentTime;
-          if (data.data.currentTime >= 8) {
+          if (data.data.currentTime >= 25 && shouldPrebufferNext()) {
             setStandbyReady(true);
           }
         }
@@ -231,11 +258,17 @@ export default function VideoPlayer({
         errorVerificationTimerRef.current = setTimeout(() => {
           const timeSinceProgress = Date.now() - lastProgressTimeRef.current;
           if (timeSinceProgress > 3000) {
-            setPlaybackError({
-              message: errorMsg,
-              time: currentTimeRef.current || 0,
-            });
-            setIsReconnecting(false);
+            const resumeAt = currentTimeRef.current || 0;
+            if (!autoRecoveryDoneRef.current && typeof onFallbackRef.current === 'function') {
+              autoRecoveryDoneRef.current = true;
+              onFallbackRef.current(resumeAt);
+            } else {
+              setPlaybackError({
+                message: errorMsg,
+                time: resumeAt,
+              });
+              setIsReconnecting(false);
+            }
           }
           errorVerificationTimerRef.current = null;
         }, 3500);
@@ -250,14 +283,16 @@ export default function VideoPlayer({
         errorVerificationTimerRef.current = null;
       }
     };
-  }, [onEnded, sendIframeCommand, autoplay]);
+  }, [sendIframeCommand, autoplay]);
 
-  // Enable standby pre-buffering only once current episode has played smoothly for 8s
+  // Defer standby next-episode pre-buffering until active episode has built a 25s cushion
   useEffect(() => {
-    if (!iframePlaying || !activeIframe || standbyReady) return;
-    const remainingMs = Math.max(1000, (8 - (currentTimeRef.current || 0)) * 1000);
+    if (!iframePlaying || !activeIframe || standbyReady || !shouldPrebufferNext()) return;
+    const remainingMs = Math.max(2000, (25 - (currentTimeRef.current || 0)) * 1000);
     const timer = setTimeout(() => {
-      setStandbyReady(true);
+      if (shouldPrebufferNext()) {
+        setStandbyReady(true);
+      }
     }, remainingMs);
     return () => clearTimeout(timer);
   }, [iframePlaying, activeIframe, standbyReady]);
@@ -576,15 +611,24 @@ export default function VideoPlayer({
                   enableWorker: true,
                   lowLatencyMode: false,
                   backBufferLength: 60,
-                  maxBufferLength: 60,
+                  maxBufferLength: 45,
                   maxMaxBufferLength: 120,
                   maxBufferSize: 60 * 1000 * 1000,
-                  manifestLoadingTimeOut: 20000,
+                  maxBufferHole: 0.5,
+                  highBufferWatchdogPeriod: 2,
+                  nudgeOffset: 0.1,
+                  nudgeMaxRetry: 5,
+                  abrBandWidthFactor: 0.9,
+                  abrBandWidthUpFactor: 0.7,
+                  manifestLoadingTimeOut: 10000,
                   manifestLoadingMaxRetry: 6,
-                  levelLoadingTimeOut: 20000,
+                  manifestLoadingRetryDelay: 500,
+                  levelLoadingTimeOut: 10000,
                   levelLoadingMaxRetry: 6,
-                  fragLoadingTimeOut: 30000,
+                  levelLoadingRetryDelay: 500,
+                  fragLoadingTimeOut: 12000,
                   fragLoadingMaxRetry: 8,
+                  fragLoadingRetryDelay: 500,
                   startFragPrefetch: true,
                   xhrSetup: streamHeaders
                     ? (xhr) => {

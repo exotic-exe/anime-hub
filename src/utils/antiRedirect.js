@@ -74,55 +74,27 @@ export function initAntiRedirectShield() {
     }
   };
 
-  // 3. Intercept unauthorized top-window redirects from cross-origin ad scripts
-  const handleBeforeUnload = (e) => {
-    if (!isInternalNavigation) {
-      // An unauthorized ad script inside an iframe is attempting to hijack window.top.location
-      e.preventDefault();
-      e.returnValue = '';
-      return '';
-    }
-  };
-
-  // 4. Anti-Popup Focus Recovery:
-  // When an ad script attempts window.open(), window loses focus.
-  // Immediately refocus ExoticHub so the user is never pulled away.
+  // 3. Anti-Popup Focus Recovery:
+  // Reclaim focus only if an external rogue popup pulled focus away (NOT when interacting with the player iframe).
   const handleWindowBlur = () => {
-    if (!isInternalNavigation) {
-      setTimeout(() => {
-        try {
-          window.focus();
-        } catch (_) {}
-      }, 50);
-    }
-  };
-
-  // 5. Trap back-button hijacking / history poisoning
-  const handlePopState = () => {
-    if (!isInternalNavigation) {
+    if (isInternalNavigation) return;
+    if (document.activeElement?.tagName === 'IFRAME') return;
+    setTimeout(() => {
+      if (document.activeElement?.tagName === 'IFRAME') return;
       try {
-        window.history.pushState(null, '', window.location.href);
+        window.focus();
       } catch (_) {}
-    }
+    }, 50);
   };
 
-  // Register capture-phase listeners for maximum reliability
+  // Register capture-phase listeners without hijacking browser back button or blocking unload
   window.addEventListener('click', handleUserClick, true);
   window.addEventListener('keydown', handleUserClick, true);
-  window.addEventListener('beforeunload', handleBeforeUnload);
   window.addEventListener('blur', handleWindowBlur);
-  window.addEventListener('popstate', handlePopState);
-
-  // Initial history lock to prevent history pushState poisoning
-  try {
-    window.history.pushState(null, '', window.location.href);
-  } catch (_) {}
 
   return () => {
     window.removeEventListener('click', handleUserClick, true);
     window.removeEventListener('keydown', handleUserClick, true);
-    window.removeEventListener('beforeunload', handleBeforeUnload);
     window.removeEventListener('blur', handleWindowBlur);
-    window.removeEventListener('popstate', handlePopState);
   };
 }

@@ -91,3 +91,16 @@ export function buildStandbyEmbedUrl(animeId, epNum = 1, serverId = 'server-1') 
 export function prewarmAnimeStream() {
   prewarmCdnConnection();
 }
+
+/**
+ * Determine if network conditions allow safe background pre-buffering
+ * without starving the active video stream of bandwidth.
+ */
+export function shouldPrebufferNext() {
+  if (typeof navigator === 'undefined') return true;
+  const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  if (!conn) return true;
+  if (conn.saveData) return false;
+  if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g') return false;
+  return true;
+}
