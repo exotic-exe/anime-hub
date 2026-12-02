@@ -14,8 +14,8 @@ export default function Hero({ anime }) {
     <div className="relative w-full min-h-[440px] flex items-end overflow-hidden mb-8 border-b border-zinc-800">
       {/* Background with blur and gradient */}
       <div
-        className="absolute inset-0 bg-cover bg-center filter brightness-[0.25]"
-        style={{ backgroundImage: `url(${banner})` }}
+        className="absolute inset-0 bg-cover bg-center filter brightness-[0.25] bg-zinc-950"
+        style={banner ? { backgroundImage: `url(${banner})` } : undefined}
       />
       <div className="absolute inset-0 bg-gradient-to-t from-black via-black/80 to-transparent" />
 

@@ -80,8 +80,8 @@ export default function Details() {
       {/* Hero Banner */}
       <div className="relative w-full h-[320px] overflow-hidden border-b border-zinc-800">
         <div
-          className="absolute inset-0 bg-cover bg-center filter brightness-[0.25]"
-          style={{ backgroundImage: `url(${banner})` }}
+          className="absolute inset-0 bg-cover bg-center filter brightness-[0.25] bg-zinc-950"
+          style={banner ? { backgroundImage: `url(${banner})` } : undefined}
         />
         <div className="absolute inset-0 bg-gradient-to-t from-black via-black/60 to-transparent" />
       </div>
@@ -207,7 +207,10 @@ export default function Details() {
         onClose={() => setDownloadModalOpen(false)}
         anime={anime}
         currentEpisode={1}
-        totalEpisodes={anime?.episodes || 1}
+        totalEpisodes={
+          anime?.episodes ||
+          (anime?.nextAiringEpisode?.episode ? Math.max(1, anime.nextAiringEpisode.episode - 1) : 1)
+        }
       />
 
       <Footer />

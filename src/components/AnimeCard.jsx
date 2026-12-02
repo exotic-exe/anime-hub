@@ -25,20 +25,22 @@ export default function AnimeCard({ anime }) {
       onMouseEnter={handleWarm}
       onTouchStart={handleWarm}
     >
-      <Link to={`/details/${anime.id}`} className="block relative aspect-[3/4.2] overflow-hidden bg-zinc-950">
-        <img
-          src={image}
-          alt={title}
-          loading="lazy"
-          decoding="async"
-          width="230"
-          height="322"
-          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-        />
+      <div className="relative aspect-[3/4.2] overflow-hidden bg-zinc-950">
+        <Link to={`/details/${anime.id}`} className="block w-full h-full">
+          <img
+            src={image}
+            alt={title}
+            loading="lazy"
+            decoding="async"
+            width="230"
+            height="322"
+            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+          />
+        </Link>
 
         {/* Score Badge */}
         {score && (
-          <div className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/80 backdrop-blur-md text-[11px] font-bold text-white flex items-center gap-1 border border-zinc-700">
+          <div className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/80 backdrop-blur-md text-[11px] font-bold text-white flex items-center gap-1 border border-zinc-700 pointer-events-none">
             <Star className="w-3 h-3 fill-current text-white" />
             {score}%
           </div>
@@ -46,23 +48,22 @@ export default function AnimeCard({ anime }) {
 
         {/* Format / Episodes Badge */}
         {(anime.episodes || anime.nextAiringEpisode?.episode) && (
-          <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-zinc-800 text-[10px] font-extrabold text-zinc-200 uppercase tracking-wider border border-zinc-700 shadow">
+          <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-zinc-800 text-[10px] font-extrabold text-zinc-200 uppercase tracking-wider border border-zinc-700 shadow pointer-events-none">
             {anime.episodes ? `${anime.episodes} EP` : `EP ${anime.nextAiringEpisode.episode - 1}`}
           </div>
         )}
 
         {/* Overlay Play Button */}
-        <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity duration-300">
+        <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity duration-300 pointer-events-none group-hover:pointer-events-auto">
           <Link
             to={`/watch/${anime.id}`}
-            onClick={(e) => e.stopPropagation()}
             className="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center shadow-xl shadow-black transform scale-90 group-hover:scale-100 transition duration-300 hover:bg-zinc-200"
             title="Watch Now"
           >
             <Play className="w-5 h-5 fill-current ml-0.5" />
           </Link>
         </div>
-      </Link>
+      </div>
 
       {/* Info Body */}
       <div className="p-3">

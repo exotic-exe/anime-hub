@@ -132,6 +132,8 @@ export default function Catalog() {
     else if (isTrending) setSelectedSort('TRENDING_DESC');
     else if (isAZ) setSelectedSort('TITLE_ROMAJI');
     else setSelectedSort('POPULARITY_DESC');
+
+    if (!isAZ) setSelectedLetter('All');
   }, [path, params.genre]);
 
   // Section title & icon configuration

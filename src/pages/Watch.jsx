@@ -114,16 +114,24 @@ export default function Watch() {
   const noticeTimerRef = useRef(null);
   const playbackTimeRef = useRef(0);
   const prevIdRef = useRef(id);
+  const prevUrlEpRef = useRef(initialEp);
   const [playbackStarted, setPlaybackStarted] = useState(false);
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
 
-  // Immediately reset episode & player stream if route :id changes (e.g. season switch or navbar search)
+  // Immediately reset or sync episode & player stream when route :id or external ?ep= param changes
   useEffect(() => {
-    if (prevIdRef.current === id) return;
-    prevIdRef.current = id;
     const paramEp = parseInt(searchParams.get('ep'), 10);
+    const idChanged = prevIdRef.current !== id;
+    const hasParamEp = !isNaN(paramEp) && paramEp > 0;
+    const epChangedExternally = hasParamEp && paramEp !== prevUrlEpRef.current;
+
+    if (!idChanged && !epChangedExternally) return;
+
+    prevIdRef.current = id;
     const saved = getAnimeHistory(id);
-    const nextEp = !isNaN(paramEp) && paramEp > 0 ? paramEp : saved?.episode > 0 ? saved.episode : 1;
+    const nextEp = hasParamEp ? paramEp : saved?.episode > 0 ? saved.episode : 1;
+    prevUrlEpRef.current = nextEp;
+
     const resolvedSrv = activeServerId === 'auto' ? 'server-1' : activeServerId;
     playbackTimeRef.current = 0;
     setSelectedEp(nextEp);
@@ -133,6 +141,12 @@ export default function Watch() {
     setCurrentResolvedServer(resolvedSrv);
     setIframeUrl(getEmbedUrlForServer(id, nextEp, resolvedSrv, 0));
   }, [id, searchParams, activeServerId]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (searchParams.get('download') === 'true') {
@@ -279,6 +293,7 @@ export default function Watch() {
     markInternalNavigation();
     const num = ep.number;
     playbackTimeRef.current = 0;
+    prevUrlEpRef.current = num;
     setSelectedEp(num);
     setSearchParams({ ep: num }, { replace: true });
     if (anime) {
@@ -300,6 +315,7 @@ export default function Watch() {
     markInternalNavigation();
     if (epNum < 1 || epNum > totalEpisodes) return;
     playbackTimeRef.current = 0;
+    prevUrlEpRef.current = epNum;
     setSelectedEp(epNum);
     setSearchParams({ ep: epNum }, { replace: true });
     const epObj = episodesList.find((e) => e.number === epNum) || { number: epNum };
@@ -425,9 +441,7 @@ export default function Watch() {
     return match?.shortName || activeServerId;
   }, [activeServerId, currentResolvedServer]);
 
-  // Listen to postMessage events from AnimeEmbed for progress tracking and auto-next episode.
-  // The iframe is now served via /api/embed (same origin), so messages arrive from window.location.origin.
-  // We also accept messages from www.animeembed.com for direct embeds (fallback).
+  // Listen to postMessage events from AnimeEmbed for playback status and progress tracking
   useEffect(() => {
     const ALLOWED_ORIGINS = new Set([
       window.location.origin,
@@ -446,18 +460,11 @@ export default function Watch() {
       if (data.event === 'progress' && typeof data.data?.currentTime === 'number') {
         playbackTimeRef.current = data.data.currentTime;
       }
-
-      // Automatically play next episode when current episode ends
-      if (data.event === 'ended') {
-        if (selectedEp < totalEpisodes) {
-          selectEpisodeNumber(selectedEp + 1);
-        }
-      }
     }
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [selectedEp, totalEpisodes]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -493,6 +500,7 @@ export default function Watch() {
         const safeEp = Math.min(Math.max(1, activeEp), computedMax);
 
         if (safeEp !== activeEp) {
+          prevUrlEpRef.current = safeEp;
           setSelectedEp(safeEp);
           setSearchParams({ ep: safeEp }, { replace: true });
           setIframeUrl(getEmbedUrlForServer(id, safeEp, activeServerId === 'auto' ? 'server-1' : activeServerId, 0));
@@ -960,58 +968,61 @@ export default function Watch() {
                   {displayedEpisodes.map((ep) => {
                     const isSelected = selectedEp === ep.number;
                     return (
-                      <button
+                      <div
                         key={ep.number}
                         ref={isSelected ? activeEpRef : null}
-                        onClick={() => handleEpClick(ep)}
-                        className={`w-full flex items-center gap-3 p-2 rounded-xl text-left transition duration-200 ${
+                        className={`w-full flex items-center gap-2 p-2 rounded-xl transition duration-200 ${
                           isSelected
                             ? 'bg-white text-black font-extrabold border border-white'
                             : 'bg-[#141414] hover:bg-zinc-900 border border-zinc-800/80 text-zinc-300'
                         }`}
                       >
-                        <div className="w-16 h-10 rounded-lg overflow-hidden flex-shrink-0 relative bg-black">
-                          <img
-                            src={ep.thumbnail}
-                            alt={ep.title}
-                            className="w-full h-full object-cover"
-                            loading="lazy"
-                          />
-                          <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                            <Play
-                              className={`w-3.5 h-3.5 fill-current ${
-                                isSelected ? 'text-black' : 'text-white'
-                              }`}
+                        <button
+                          type="button"
+                          onClick={() => handleEpClick(ep)}
+                          className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                        >
+                          <div className="w-16 h-10 rounded-lg overflow-hidden flex-shrink-0 relative bg-black">
+                            <img
+                              src={ep.thumbnail}
+                              alt={ep.title}
+                              className="w-full h-full object-cover"
+                              loading="lazy"
                             />
+                            <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
+                              <Play
+                                className={`w-3.5 h-3.5 fill-current ${
+                                  isSelected ? 'text-black' : 'text-white'
+                                }`}
+                              />
+                            </div>
                           </div>
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <div
-                            className={`text-xs font-bold truncate ${
-                              isSelected ? 'text-black' : 'text-zinc-200'
-                            }`}
-                          >
-                            {ep.title}
+                          <div className="flex-1 min-w-0">
+                            <div
+                              className={`text-xs font-bold truncate ${
+                                isSelected ? 'text-black' : 'text-zinc-200'
+                              }`}
+                            >
+                              {ep.title}
+                            </div>
+                            <div
+                              className={`text-[10px] font-semibold mt-0.5 ${
+                                isSelected ? 'text-zinc-700' : 'text-zinc-500'
+                              }`}
+                            >
+                              Episode {ep.number}
+                            </div>
                           </div>
-                          <div
-                            className={`text-[10px] font-semibold mt-0.5 ${
-                              isSelected ? 'text-zinc-700' : 'text-zinc-500'
-                            }`}
-                          >
-                            Episode {ep.number}
-                          </div>
-                        </div>
+                        </button>
 
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          onClick={(e) => {
-                            e.stopPropagation();
+                        <button
+                          type="button"
+                          onClick={() => {
                             markInternalNavigation();
                             setSelectedEp(ep.number);
                             setDownloadModalOpen(true);
                           }}
-                          className={`p-1.5 rounded-lg transition flex-shrink-0 ${
+                          className={`p-1.5 rounded-lg transition flex-shrink-0 cursor-pointer ${
                             isSelected
                               ? 'text-black hover:bg-black/10'
                               : 'text-zinc-500 hover:text-emerald-400 hover:bg-zinc-800'
@@ -1019,8 +1030,8 @@ export default function Watch() {
                           title={`Download Episode ${ep.number}`}
                         >
                           <Download className="w-3.5 h-3.5" />
-                        </div>
-                      </button>
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
