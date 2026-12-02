@@ -1,12 +1,8 @@
 /**
  * Ultra-Low-Latency Stream Preloader & Pre-warming Engine
- * Reduces streaming startup latency to under half a second (< 500ms)
- * through speculative connection warming, asset caching, and standby iframe buffering.
+ * Keeps streaming CDN TLS sockets warm for instant (< 500ms) episode loading
+ * without triggering rate limits or competing with active video bandwidth.
  */
-
-const warmedUrls = new Set();
-let hiddenPrewarmerEl = null;
-let prewarmTimeout = null;
 
 /**
  * Preconnect and prefetch DNS for high-speed streaming CDNs
@@ -65,8 +61,20 @@ export function buildEmbedUrl(animeId, epNum = 1, serverId = 'server-1', startTi
     server = '2';
   }
 
+  let volParam = '';
+  try {
+    const savedVol = typeof localStorage !== 'undefined' ? localStorage.getItem('exotic_volume') : null;
+    if (savedVol !== null && Number.isFinite(parseFloat(savedVol))) {
+      volParam = `&volume=${Math.round(Math.max(0, Math.min(1, parseFloat(savedVol))) * 100)}`;
+    }
+    const savedMuted = typeof localStorage !== 'undefined' ? localStorage.getItem('exotic_muted') : null;
+    if (savedMuted === 'true') {
+      volParam += '&muted=1';
+    }
+  } catch (_) {}
+
   const autoPlayParam = autoplay ? 'autoPlay=1' : 'autoPlay=0&muted=1';
-  return `https://www.animeembed.com/embed/ani/${animeId}/${num}?track=${track}&server=${server}&${autoPlayParam}${startParam}`;
+  return `https://www.animeembed.com/embed/ani/${animeId}/${num}?track=${track}&server=${server}&${autoPlayParam}&accent=ffffff&hide=next,title${volParam}${startParam}`;
 }
 
 /**
@@ -77,36 +85,9 @@ export function buildStandbyEmbedUrl(animeId, epNum = 1, serverId = 'server-1') 
 }
 
 /**
- * Speculatively pre-warm an anime episode stream
- * Called when hovering anime cards, viewing search results, or on anime Details page.
- * Keeps connection warm and primes browser cache with zero sound/playback.
+ * Speculatively pre-warm CDN connection when hovering anime cards or on Details page.
+ * Keeps TCP/TLS connection hot without wasting HTTP requests or rate-limit quota.
  */
-export function prewarmAnimeStream(animeId, epNum = 1, serverId = 'server-1') {
-  if (!animeId || typeof document === 'undefined') return;
-
+export function prewarmAnimeStream() {
   prewarmCdnConnection();
-
-  const url = buildStandbyEmbedUrl(animeId, epNum, serverId);
-  if (warmedUrls.has(url)) return;
-  warmedUrls.add(url);
-
-  // Keep set bounded to avoid memory growth
-  if (warmedUrls.size > 20) {
-    const oldest = warmedUrls.values().next().value;
-    warmedUrls.delete(oldest);
-  }
-
-  // Pre-fetch the document
-  const linkPrefetch = document.createElement('link');
-  linkPrefetch.rel = 'prefetch';
-  linkPrefetch.href = url;
-  linkPrefetch.as = 'document';
-  document.head.appendChild(linkPrefetch);
-
-  // Remove prefetch element after 30s to keep DOM clean
-  setTimeout(() => {
-    try {
-      if (linkPrefetch.parentNode) linkPrefetch.parentNode.removeChild(linkPrefetch);
-    } catch (_) {}
-  }, 30000);
 }

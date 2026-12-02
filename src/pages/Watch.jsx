@@ -5,7 +5,6 @@ import VideoPlayer from '../components/VideoPlayer';
 import Footer from '../components/Footer';
 import DownloadModal from '../components/DownloadModal';
 import { fetchAnimeDetails, fetchAnimeSeasons } from '../api';
-import { searchStreamAnime, fetchStreamEpisodes, fetchEpisodeStream, getBestStreamUrl } from '../api/streaming';
 import { getAnimeHistory, saveWatchHistory } from '../utils/history';
 import {
   Star,
@@ -28,6 +27,7 @@ import {
 } from 'lucide-react';
 import { stripHtml } from '../utils/sanitize';
 import { markInternalNavigation } from '../utils/antiRedirect';
+import { buildEmbedUrl, buildStandbyEmbedUrl } from '../utils/streamPreloader';
 
 const CHUNK_SIZE = 100;
 
@@ -72,47 +72,12 @@ const SERVERS = [
 
 // Helper to generate clean, high-speed direct CDN embed URLs with autoPlay and auto-skip
 function getEmbedUrlForServer(animeId, epNum, serverId, startTime = 0) {
-  if (!animeId) return '';
-  const num = Math.max(1, Number(epNum) || 1);
-  const startSec = Math.floor(Number(startTime) || 0);
-  const startParam = startSec > 3 ? `&start=${startSec}` : '';
-
-  let track = 'sub';
-  let server = '1';
-
-  if (serverId === 'server-2') {
-    track = 'sub';
-    server = '2';
-  } else if (serverId === 'server-3') {
-    track = 'dub';
-    server = '1';
-  } else if (serverId === 'server-4') {
-    track = 'dub';
-    server = '2';
-  }
-
-  return `https://www.animeembed.com/embed/ani/${animeId}/${num}?track=${track}&server=${server}&autoPlay=1${startParam}`;
+  return buildEmbedUrl(animeId, epNum, serverId, startTime, true);
 }
 
-// Standby silent embed URL for instant zero-latency background pre-buffering
+// Standby silent embed URL for deferred background pre-buffering
 function getStandbyEmbedUrlForServer(animeId, epNum, serverId) {
-  if (!animeId) return '';
-  const num = Math.max(1, Number(epNum) || 1);
-  let track = 'sub';
-  let server = '1';
-
-  if (serverId === 'server-2') {
-    track = 'sub';
-    server = '2';
-  } else if (serverId === 'server-3') {
-    track = 'dub';
-    server = '1';
-  } else if (serverId === 'server-4') {
-    track = 'dub';
-    server = '2';
-  }
-
-  return `https://www.animeembed.com/embed/ani/${animeId}/${num}?track=${track}&server=${server}&autoPlay=0&muted=1`;
+  return buildStandbyEmbedUrl(animeId, epNum, serverId);
 }
 
 export default function Watch() {
@@ -148,7 +113,26 @@ export default function Watch() {
   const [autoSwitchNotice, setAutoSwitchNotice] = useState(null);
   const noticeTimerRef = useRef(null);
   const playbackTimeRef = useRef(0);
+  const prevIdRef = useRef(id);
+  const [playbackStarted, setPlaybackStarted] = useState(false);
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+
+  // Immediately reset episode & player stream if route :id changes (e.g. season switch or navbar search)
+  useEffect(() => {
+    if (prevIdRef.current === id) return;
+    prevIdRef.current = id;
+    const paramEp = parseInt(searchParams.get('ep'), 10);
+    const saved = getAnimeHistory(id);
+    const nextEp = !isNaN(paramEp) && paramEp > 0 ? paramEp : saved?.episode > 0 ? saved.episode : 1;
+    const resolvedSrv = activeServerId === 'auto' ? 'server-1' : activeServerId;
+    playbackTimeRef.current = 0;
+    setSelectedEp(nextEp);
+    setPlaybackStarted(false);
+    setStreamUrl('');
+    setStreamError(null);
+    setCurrentResolvedServer(resolvedSrv);
+    setIframeUrl(getEmbedUrlForServer(id, nextEp, resolvedSrv, 0));
+  }, [id, searchParams, activeServerId]);
 
   useEffect(() => {
     if (searchParams.get('download') === 'true') {
@@ -272,6 +256,7 @@ export default function Watch() {
     const num = epNumber || ep?.number || selectedEp || 1;
     setStreamError(null);
     setStreamLoading(false);
+    setPlaybackStarted(false);
 
     let resolvedServer = 'server-1';
     if (targetServerId === 'server-2') {
@@ -455,6 +440,9 @@ export default function Watch() {
       if (!data || data.channel !== 'animeembed' || data.version !== 1) return;
 
       // Track playback progress continuously (for seamless reload & server switch)
+      if (data.event === 'play' || data.event === 'progress') {
+        setPlaybackStarted(true);
+      }
       if (data.event === 'progress' && typeof data.data?.currentTime === 'number') {
         playbackTimeRef.current = data.data.currentTime;
       }
@@ -491,6 +479,10 @@ export default function Watch() {
           `Watch ${animeTitle} online in HD with Artplayer, custom subtitles (CC), and skip intro on ExoticHub.`
         );
 
+        const paramEp = parseInt(searchParams.get('ep'), 10);
+        const savedHist = getAnimeHistory(id);
+        const activeEp = !isNaN(paramEp) && paramEp > 0 ? paramEp : savedHist?.episode > 0 ? savedHist.episode : 1;
+
         const explicit = Number(data?.episodes);
         const computedMax = Math.max(
           explicit || 0,
@@ -498,11 +490,12 @@ export default function Watch() {
           data?.streamingEpisodes?.length || 0,
           1
         );
-        const safeEp = Math.min(Math.max(1, selectedEp), computedMax);
+        const safeEp = Math.min(Math.max(1, activeEp), computedMax);
 
-        if (safeEp !== selectedEp) {
+        if (safeEp !== activeEp) {
           setSelectedEp(safeEp);
           setSearchParams({ ep: safeEp }, { replace: true });
+          setIframeUrl(getEmbedUrlForServer(id, safeEp, activeServerId === 'auto' ? 'server-1' : activeServerId, 0));
         }
 
         // Save progress to watch history
@@ -555,8 +548,8 @@ export default function Watch() {
     <div className="min-h-screen bg-black text-[#ededed]">
       <Navbar />
 
-      {/* Instant zero-delay background prefetch for next episode */}
-      {nextEpEmbedUrl && (
+      {/* Deferred background prefetch for next episode once current stream is actively playing */}
+      {playbackStarted && nextEpEmbedUrl && (
         <link rel="prefetch" href={nextEpEmbedUrl} as="document" />
       )}
 
@@ -569,7 +562,7 @@ export default function Watch() {
               <VideoPlayer
                 url={streamUrl}
                 iframe={iframeUrl}
-                standbyIframe={nextEpStandbyUrl}
+                standbyIframe={playbackStarted ? nextEpStandbyUrl : ''}
                 streamHeaders={streamHeaders}
                 poster={anime?.bannerImage || anime?.coverImage?.extraLarge}
                 animeName={title}

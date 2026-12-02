@@ -1,18 +1,11 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import Artplayer from 'artplayer';
-import Hls from 'hls.js';
 import { isSafeUrl } from '../utils/sanitize';
 import { recordPlayerInteraction, markInternalNavigation } from '../utils/antiRedirect';
 import {
   AlertCircle,
   RefreshCw,
   Server,
-  Zap,
-  CheckCircle2,
   Play,
-  Pause,
-  RotateCcw,
-  RotateCw,
   Volume2,
   VolumeX,
   Maximize2,
@@ -65,22 +58,30 @@ export default function VideoPlayer({
   const [playbackError, setPlaybackError] = useState(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isBuffering, setIsBuffering] = useState(false);
 
   // Native Control Layer States for Ad-Shielded Iframe
   const [iframeStarted, setIframeStarted] = useState(Boolean(autoplay));
   const [iframePlaying, setIframePlaying] = useState(Boolean(autoplay));
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const [isMuted, setIsMuted] = useState(false);
-  const [isControlsVisible, setIsControlsVisible] = useState(true);
+  const [standbyReady, setStandbyReady] = useState(false);
+  const [customNotice, setCustomNotice] = useState('');
+  const [volume, setVolume] = useState(() => {
+    try {
+      const saved = localStorage.getItem('exotic_volume');
+      if (saved !== null && Number.isFinite(parseFloat(saved))) {
+        return Math.max(0, Math.min(1, parseFloat(saved)));
+      }
+    } catch (_) {}
+    return 1;
+  });
+  const [isMuted, setIsMuted] = useState(() => {
+    try {
+      return localStorage.getItem('exotic_muted') === 'true';
+    } catch (_) {}
+    return false;
+  });
 
-  // Interaction refs
-  const isDraggingSeekRef = useRef(false);
-  const activityTimerRef = useRef(null);
-  const lastClickTimeRef = useRef(0);
-  const clickTimeoutRef = useRef(null);
+  // Playback timing & error recovery refs (no per-second React re-renders)
+  const durationRef = useRef(0);
   const lastProgressTimeRef = useRef(Date.now());
   const errorVerificationTimerRef = useRef(null);
 
@@ -89,11 +90,17 @@ export default function VideoPlayer({
     setActiveUrl(url);
     setActiveIframe(iframe);
     setPlaybackError(null);
+    setCustomNotice('');
     setIframeStarted(Boolean(autoplay));
     setIframePlaying(Boolean(autoplay));
-    setCurrentTime(0);
-    setDuration(0);
+    setStandbyReady(false);
     currentTimeRef.current = 0;
+    durationRef.current = 0;
+    lastProgressTimeRef.current = Date.now();
+    if (errorVerificationTimerRef.current) {
+      clearTimeout(errorVerificationTimerRef.current);
+      errorVerificationTimerRef.current = null;
+    }
   }, [url, iframe, autoplay]);
 
   useEffect(() => {
@@ -116,22 +123,18 @@ export default function VideoPlayer({
     } catch (_) {}
   }, []);
 
-  // Silent feedback without visual overlays or animations
-  const showFeedback = useCallback(() => {}, []);
-
   // Fast-warm iframe and immediately trigger playback to eliminate startup delay
   const handleIframeLoad = useCallback(() => {
-    sendIframeCommand('play');
-    setTimeout(() => {
+    if (autoplay) {
       sendIframeCommand('play');
-    }, 250);
-  }, [sendIframeCommand]);
+    }
+  }, [autoplay, sendIframeCommand]);
 
   // Reconnect and reload iframe stream at exact timestamp
   const handleIframeReconnect = useCallback(
     (targetTime) => {
       const resume =
-        typeof targetTime === 'number' ? targetTime : currentTimeRef.current || currentTime || 0;
+        typeof targetTime === 'number' ? targetTime : currentTimeRef.current || 0;
       setIsReconnecting(true);
       setPlaybackError(null);
       if (onReloadStream) {
@@ -155,7 +158,7 @@ export default function VideoPlayer({
         }, 80);
       }
     },
-    [iframe, onReloadStream, currentTime]
+    [iframe, onReloadStream]
   );
 
   // Track iframe playback state via postMessage from AnimeEmbed
@@ -169,8 +172,15 @@ export default function VideoPlayer({
       if (!data || data.channel !== 'animeembed' || data.version !== 1) return;
 
       if (data.event === 'ready') {
-        // Player mounted and ready inside iframe — eagerly initiate playback to remove all delay
-        sendIframeCommand('play');
+        // Player mounted and ready inside iframe — eagerly initiate playback
+        if (autoplay) {
+          sendIframeCommand('play');
+        }
+        try {
+          if (localStorage.getItem('exotic_muted') === 'true') {
+            sendIframeCommand('setMuted', { muted: true });
+          }
+        } catch (_) {}
         if (autoplay) {
           setIframeStarted(true);
           setIframePlaying(true);
@@ -178,7 +188,6 @@ export default function VideoPlayer({
       } else if (data.event === 'play') {
         setIframeStarted(true);
         setIframePlaying(true);
-        setIsBuffering(false);
         setPlaybackError(null);
         setIsReconnecting(false);
         if (errorVerificationTimerRef.current) {
@@ -189,50 +198,42 @@ export default function VideoPlayer({
         // Startup timing received silently
       } else if (data.event === 'pause') {
         setIframePlaying(false);
-        setIsBuffering(false);
-      } else if (data.event === 'buffering') {
-        setIsBuffering(true);
       } else if (data.event === 'ended') {
         setIframePlaying(false);
-        setIsBuffering(false);
         if (typeof onEnded === 'function') onEnded();
       } else if (data.event === 'progress') {
-        setIsBuffering(false);
         setIframeStarted(true);
+        setIframePlaying(true);
         setPlaybackError(null);
         setIsReconnecting(false);
         lastProgressTimeRef.current = Date.now();
 
-        // If an error verification timer was active, cancel it because playback is advancing smoothly!
         if (errorVerificationTimerRef.current) {
           clearTimeout(errorVerificationTimerRef.current);
           errorVerificationTimerRef.current = null;
         }
 
         if (typeof data.data?.currentTime === 'number') {
-          if (!isDraggingSeekRef.current) {
-            setCurrentTime(data.data.currentTime);
-            currentTimeRef.current = data.data.currentTime;
+          currentTimeRef.current = data.data.currentTime;
+          if (data.data.currentTime >= 8) {
+            setStandbyReady(true);
           }
         }
         if (typeof data.data?.duration === 'number' && data.data.duration > 0) {
-          setDuration(data.data.duration);
+          durationRef.current = data.data.duration;
         }
       } else if (data.event === 'error') {
         const errorMsg = data.data?.message || 'Playback interrupted';
-        const time = currentTimeRef.current || currentTime || 0;
+        const time = currentTimeRef.current || 0;
         console.warn('[VideoPlayer] Transient player status:', errorMsg, 'at', time);
 
-        // Do NOT immediately unmount/reload the iframe (which causes auto-skip intro to glitch and reload).
-        // Instead, verify if progress has genuinely stopped for at least 3.5 seconds.
         if (errorVerificationTimerRef.current) clearTimeout(errorVerificationTimerRef.current);
         errorVerificationTimerRef.current = setTimeout(() => {
           const timeSinceProgress = Date.now() - lastProgressTimeRef.current;
-          // If no progress event arrived for >3000ms, the stream is truly stalled
           if (timeSinceProgress > 3000) {
             setPlaybackError({
               message: errorMsg,
-              time: currentTimeRef.current || currentTime || 0,
+              time: currentTimeRef.current || 0,
             });
             setIsReconnecting(false);
           }
@@ -249,22 +250,17 @@ export default function VideoPlayer({
         errorVerificationTimerRef.current = null;
       }
     };
-  }, [onEnded, onReloadStream, onNextServer, handleIframeReconnect, currentTime]);
+  }, [onEnded, sendIframeCommand, autoplay]);
 
-  // Smooth continuous progress increment while playing (resynced on every progress event)
+  // Enable standby pre-buffering only once current episode has played smoothly for 8s
   useEffect(() => {
-    if (!iframePlaying || !activeIframe) return;
-    const interval = setInterval(() => {
-      if (!isDraggingSeekRef.current) {
-        setCurrentTime((prev) => {
-          const next = prev + 0.25;
-          currentTimeRef.current = next;
-          return next;
-        });
-      }
-    }, 250);
-    return () => clearInterval(interval);
-  }, [iframePlaying, activeIframe]);
+    if (!iframePlaying || !activeIframe || standbyReady) return;
+    const remainingMs = Math.max(1000, (8 - (currentTimeRef.current || 0)) * 1000);
+    const timer = setTimeout(() => {
+      setStandbyReady(true);
+    }, remainingMs);
+    return () => clearTimeout(timer);
+  }, [iframePlaying, activeIframe, standbyReady]);
 
   // Track browser fullscreen changes
   useEffect(() => {
@@ -294,125 +290,76 @@ export default function VideoPlayer({
     if (iframePlaying) {
       setIframePlaying(false);
       sendIframeCommand('pause');
-      showFeedback('pause', 'Paused');
     } else {
       setIframePlaying(true);
       sendIframeCommand('play');
-      showFeedback('play', 'Playing');
     }
-  }, [iframePlaying, sendIframeCommand, showFeedback]);
+  }, [iframePlaying, sendIframeCommand]);
 
   // Relative seek (-10s / +10s)
   const handleSeekRelative = useCallback(
     (delta) => {
       recordPlayerInteraction();
       markInternalNavigation();
-      const current = currentTimeRef.current || currentTime || 0;
-      const target = Math.max(0, Math.min(duration || 999999, current + delta));
+      const current = currentTimeRef.current || 0;
+      const maxDur = durationRef.current || 999999;
+      const target = Math.max(0, Math.min(maxDur, current + delta));
       currentTimeRef.current = target;
-      setCurrentTime(target);
       sendIframeCommand('seek', { time: target });
-      showFeedback(delta > 0 ? 'forward' : 'backward', `${delta > 0 ? '+' : ''}${delta}s`);
     },
-    [currentTime, duration, sendIframeCommand, showFeedback]
+    [sendIframeCommand]
   );
 
-  // Absolute seek (scrubber)
-  const handleSeekTo = useCallback(
-    (targetTime) => {
-      recordPlayerInteraction();
-      markInternalNavigation();
-      const clamped = Math.max(0, Math.min(duration || 999999, targetTime));
-      currentTimeRef.current = clamped;
-      setCurrentTime(clamped);
-      sendIframeCommand('seek', { time: clamped });
-    },
-    [duration, sendIframeCommand]
-  );
-
-  // Toggle mute
+  // Toggle mute (persisted in localStorage & synced across iframe/Artplayer)
   const toggleMute = useCallback(() => {
     recordPlayerInteraction();
     markInternalNavigation();
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
+    try {
+      localStorage.setItem('exotic_muted', String(nextMuted));
+    } catch (_) {}
     sendIframeCommand('setMuted', { muted: nextMuted });
-    showFeedback(nextMuted ? 'mute' : 'volume', nextMuted ? 'Muted' : `${Math.round(volume * 100)}%`);
-  }, [isMuted, volume, sendIframeCommand, showFeedback]);
+    if (!nextMuted && volume === 0) {
+      const restored = 0.5;
+      setVolume(restored);
+      try {
+        localStorage.setItem('exotic_volume', String(restored));
+      } catch (_) {}
+      sendIframeCommand('setVolume', { volume: restored });
+      if (instanceRef.current) {
+        instanceRef.current.volume = restored;
+      }
+    }
+    if (instanceRef.current) {
+      instanceRef.current.muted = nextMuted;
+    }
+  }, [isMuted, volume, sendIframeCommand]);
 
-  // Volume slider change
+  // Volume slider change (persisted in localStorage & synced across iframe/Artplayer)
   const handleVolumeChange = useCallback(
     (newVol) => {
       recordPlayerInteraction();
       markInternalNavigation();
       const clamped = Math.max(0, Math.min(1, newVol));
+      const nextMuted = clamped === 0;
       setVolume(clamped);
-      if (clamped > 0 && isMuted) {
-        setIsMuted(false);
-        sendIframeCommand('setMuted', { muted: false });
-      }
+      setIsMuted(nextMuted);
+      try {
+        localStorage.setItem('exotic_volume', String(clamped));
+        localStorage.setItem('exotic_muted', String(nextMuted));
+      } catch (_) {}
+      sendIframeCommand('setMuted', { muted: nextMuted });
       sendIframeCommand('setVolume', { volume: clamped });
-      showFeedback('volume', `${Math.round(clamped * 100)}%`);
+      if (instanceRef.current) {
+        instanceRef.current.muted = nextMuted;
+        instanceRef.current.volume = clamped;
+      }
     },
-    [isMuted, sendIframeCommand, showFeedback]
+    [sendIframeCommand]
   );
 
-  // Skip intro helper
-  const handleSkipIntro = useCallback(() => {
-    const current = currentTimeRef.current || currentTime || 0;
-    const target = current < 30 ? 85 : current + 85;
-    handleSeekTo(target);
-    showFeedback('forward', 'Intro Skipped');
-  }, [handleSeekTo, showFeedback, currentTime]);
-
-  // Single & Double click detection over video surface
-  function handleScreenClick(e) {
-    if (e.target.closest('[data-controls]')) return;
-    recordPlayerInteraction();
-    markInternalNavigation();
-
-    const now = Date.now();
-    const rect = containerRef.current?.getBoundingClientRect();
-    const clickX = rect ? (e.clientX - rect.left) / rect.width : 0.5;
-
-    if (now - lastClickTimeRef.current < 260) {
-      // Double click detected! Cancel single click
-      if (clickTimeoutRef.current) {
-        clearTimeout(clickTimeoutRef.current);
-        clickTimeoutRef.current = null;
-      }
-      lastClickTimeRef.current = 0;
-
-      if (clickX < 0.35) {
-        handleSeekRelative(-10);
-      } else if (clickX > 0.65) {
-        handleSeekRelative(10);
-      } else {
-        handleToggleFullscreen();
-      }
-    } else {
-      // Single click candidate
-      lastClickTimeRef.current = now;
-      if (clickTimeoutRef.current) clearTimeout(clickTimeoutRef.current);
-      clickTimeoutRef.current = setTimeout(() => {
-        togglePlayPause();
-        clickTimeoutRef.current = null;
-      }, 260);
-    }
-  }
-
-  // Auto-hide controls bar after user inactivity
-  const handleUserActivity = useCallback(() => {
-    setIsControlsVisible(true);
-    if (activityTimerRef.current) clearTimeout(activityTimerRef.current);
-    if (iframePlaying) {
-      activityTimerRef.current = setTimeout(() => {
-        setIsControlsVisible(false);
-      }, 3200);
-    }
-  }, [iframePlaying]);
-
-  // Keyboard shortcut listener
+  // Keyboard shortcut listener when focus is on parent document
   useEffect(() => {
     if (!activeIframe) return;
 
@@ -451,8 +398,6 @@ export default function VideoPlayer({
   }, [
     activeIframe,
     volume,
-    isMuted,
-    iframePlaying,
     togglePlayPause,
     handleSeekRelative,
     handleVolumeChange,
@@ -515,8 +460,10 @@ export default function VideoPlayer({
     }
   }
 
-  // Artplayer instance initialization (when playing direct .m3u8/.mp4 stream)
+  // Artplayer instance initialization (dynamically imported only when playing direct .m3u8/.mp4 stream)
   useEffect(() => {
+    let isCancelled = false;
+
     if (hlsRef.current) {
       try {
         hlsRef.current.stopLoad();
@@ -547,238 +494,260 @@ export default function VideoPlayer({
     if (!hasDirectStream || hasIframe) return;
     if (!artRef.current) return;
 
-    let netRecoveryCount = 0;
-    let mediaRecoveryCount = 0;
+    Promise.all([import('artplayer'), import('hls.js')])
+      .then(([artModule, hlsModule]) => {
+        if (isCancelled || !artRef.current) return;
+        const Artplayer = artModule.default || artModule;
+        const Hls = hlsModule.default || hlsModule;
 
-    const art = new Artplayer({
-      container: artRef.current,
-      url: activeUrl,
-      poster: poster,
-      volume: 0.7,
-      isLive: false,
-      muted: false,
-      autoplay: autoplay,
-      pip: true,
-      autoSize: true,
-      autoMini: true,
-      screenshot: true,
-      setting: true,
-      loop: false,
-      flip: true,
-      playbackRate: true,
-      aspectRatio: true,
-      fullscreen: true,
-      fullscreenWeb: true,
-      subtitleOffset: true,
-      miniProgressBar: true,
-      mutex: true,
-      backdrop: true,
-      playsInline: true,
-      autoPlayback: true,
-      airplay: true,
-      theme: '#ffffff',
-      moreVideoAttr: {
-        crossOrigin: 'anonymous',
-      },
-      subtitle: activeSub
-        ? {
-            url: activeSub,
-            type: 'vtt',
-            style: {
-              color: '#ffffff',
-              fontSize: '22px',
-              textShadow: '0 2px 4px rgba(0,0,0,0.9), 0 0 2px #000',
-              fontFamily: 'Inter, system-ui, sans-serif',
-              fontWeight: '700',
-            },
-            encoding: 'utf-8',
-          }
-        : undefined,
-      controls: activeSub
-        ? [
-            {
-              position: 'right',
-              html: '<span style="font-size:12px; font-weight:bold; background:#27272a; padding:3px 8px; border-radius:4px; color:#ffffff; border:1px solid #3f3f46;">CC</span>',
-              tooltip: 'Toggle Captions (Subtitles)',
-              click: function () {
-                art.subtitle.show = !art.subtitle.show;
-                art.notice.show = art.subtitle.show ? 'Captions: ON' : 'Captions: OFF';
-                setCcStatus(art.subtitle.show ? 'ON' : 'OFF');
-              },
-            },
-          ]
-        : [],
-      customType: {
-        m3u8: function (video, m3u8Url, artInstance) {
-          if (Hls.isSupported()) {
-            if (hlsRef.current) {
-              try {
-                hlsRef.current.stopLoad();
-                hlsRef.current.detachMedia();
-                hlsRef.current.destroy();
-              } catch (e) {}
-              hlsRef.current = null;
-            }
+        let netRecoveryCount = 0;
+        let mediaRecoveryCount = 0;
 
-            const hls = new Hls({
-              enableWorker: true,
-              lowLatencyMode: false,
-              backBufferLength: 60,
-              maxBufferLength: 60,
-              maxMaxBufferLength: 120,
-              maxBufferSize: 60 * 1000 * 1000,
-              manifestLoadingTimeOut: 20000,
-              manifestLoadingMaxRetry: 6,
-              levelLoadingTimeOut: 20000,
-              levelLoadingMaxRetry: 6,
-              fragLoadingTimeOut: 30000,
-              fragLoadingMaxRetry: 8,
-              startFragPrefetch: true,
-              xhrSetup: streamHeaders
-                ? (xhr) => {
-                    Object.entries(streamHeaders).forEach(([k, v]) => xhr.setRequestHeader(k, v));
-                  }
-                : undefined,
-            });
-
-            hls.on(Hls.Events.ERROR, function (event, data) {
-              console.warn('[HLS Error Event]', data.type, data.details, 'Fatal:', data.fatal);
-
-              if (data.fatal) {
-                switch (data.type) {
-                  case Hls.ErrorTypes.NETWORK_ERROR:
-                    if (netRecoveryCount < 3) {
-                      netRecoveryCount++;
-                      console.log(`[HLS] Auto-recovering network error (Attempt ${netRecoveryCount}/3)...`);
-                      hls.startLoad();
-                    } else {
-                      console.error('[HLS] Network error recovery exhausted.');
-                      const time = video.currentTime || currentTimeRef.current || 0;
-                      setPlaybackError({
-                        message: 'Stream connection interrupted.',
-                        time,
-                      });
-                    }
-                    break;
-
-                  case Hls.ErrorTypes.MEDIA_ERROR:
-                    if (mediaRecoveryCount < 3) {
-                      mediaRecoveryCount++;
-                      console.log(`[HLS] Auto-recovering media error (Attempt ${mediaRecoveryCount}/3)...`);
-                      hls.recoverMediaError();
-                    } else {
-                      console.error('[HLS] Media decode error recovery exhausted.');
-                      const time = video.currentTime || currentTimeRef.current || 0;
-                      setPlaybackError({
-                        message: 'Media decoding interrupted.',
-                        time,
-                      });
-                    }
-                    break;
-
-                  default:
-                    console.error('[HLS] Fatal unrecoverable error:', data.details);
-                    const time = video.currentTime || currentTimeRef.current || 0;
-                    setPlaybackError({
-                      message: 'Playback interrupted. Stream stalled or disconnected.',
-                      time,
-                    });
-                    break;
-                }
+        const art = new Artplayer({
+          container: artRef.current,
+          url: activeUrl,
+          poster: poster,
+          volume: volume,
+          isLive: false,
+          muted: isMuted,
+          autoplay: autoplay,
+          pip: true,
+          autoSize: true,
+          autoMini: true,
+          screenshot: true,
+          setting: true,
+          loop: false,
+          flip: true,
+          playbackRate: true,
+          aspectRatio: true,
+          fullscreen: true,
+          fullscreenWeb: true,
+          subtitleOffset: true,
+          miniProgressBar: true,
+          mutex: true,
+          backdrop: true,
+          playsInline: true,
+          autoPlayback: true,
+          airplay: true,
+          theme: '#ffffff',
+          moreVideoAttr: {
+            crossOrigin: 'anonymous',
+          },
+          subtitle: activeSub
+            ? {
+                url: activeSub,
+                type: 'vtt',
+                style: {
+                  color: '#ffffff',
+                  fontSize: '22px',
+                  textShadow: '0 2px 4px rgba(0,0,0,0.9), 0 0 2px #000',
+                  fontFamily: 'Inter, system-ui, sans-serif',
+                  fontWeight: '700',
+                },
+                encoding: 'utf-8',
               }
-            });
+            : undefined,
+          controls: activeSub
+            ? [
+                {
+                  position: 'right',
+                  html: '<span style="font-size:12px; font-weight:bold; background:#27272a; padding:3px 8px; border-radius:4px; color:#ffffff; border:1px solid #3f3f46;">CC</span>',
+                  tooltip: 'Toggle Captions (Subtitles)',
+                  click: function () {
+                    art.subtitle.show = !art.subtitle.show;
+                    setCcStatus(art.subtitle.show ? 'ON' : 'OFF');
+                  },
+                },
+              ]
+            : [],
+          customType: {
+            m3u8: function (video, m3u8Url, artInstance) {
+              if (Hls.isSupported()) {
+                if (hlsRef.current) {
+                  try {
+                    hlsRef.current.stopLoad();
+                    hlsRef.current.detachMedia();
+                    hlsRef.current.destroy();
+                  } catch (e) {}
+                  hlsRef.current = null;
+                }
 
-            hls.loadSource(m3u8Url);
-            hls.attachMedia(video);
-            hlsRef.current = hls;
-            if (artInstance) artInstance.hls = hls;
-          } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-            video.src = m3u8Url;
+                const hls = new Hls({
+                  enableWorker: true,
+                  lowLatencyMode: false,
+                  backBufferLength: 60,
+                  maxBufferLength: 60,
+                  maxMaxBufferLength: 120,
+                  maxBufferSize: 60 * 1000 * 1000,
+                  manifestLoadingTimeOut: 20000,
+                  manifestLoadingMaxRetry: 6,
+                  levelLoadingTimeOut: 20000,
+                  levelLoadingMaxRetry: 6,
+                  fragLoadingTimeOut: 30000,
+                  fragLoadingMaxRetry: 8,
+                  startFragPrefetch: true,
+                  xhrSetup: streamHeaders
+                    ? (xhr) => {
+                        Object.entries(streamHeaders).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+                      }
+                    : undefined,
+                });
+
+                hls.on(Hls.Events.ERROR, function (event, data) {
+                  console.warn('[HLS Error Event]', data.type, data.details, 'Fatal:', data.fatal);
+
+                  if (data.fatal) {
+                    switch (data.type) {
+                      case Hls.ErrorTypes.NETWORK_ERROR:
+                        if (netRecoveryCount < 3) {
+                          netRecoveryCount++;
+                          console.log(`[HLS] Auto-recovering network error (Attempt ${netRecoveryCount}/3)...`);
+                          hls.startLoad();
+                        } else {
+                          console.error('[HLS] Network error recovery exhausted.');
+                          const time = video.currentTime || currentTimeRef.current || 0;
+                          setPlaybackError({
+                            message: 'Stream connection interrupted.',
+                            time,
+                          });
+                        }
+                        break;
+
+                      case Hls.ErrorTypes.MEDIA_ERROR:
+                        if (mediaRecoveryCount < 3) {
+                          mediaRecoveryCount++;
+                          console.log(`[HLS] Auto-recovering media error (Attempt ${mediaRecoveryCount}/3)...`);
+                          hls.recoverMediaError();
+                        } else {
+                          console.error('[HLS] Media decode error recovery exhausted.');
+                          const time = video.currentTime || currentTimeRef.current || 0;
+                          setPlaybackError({
+                            message: 'Media decoding interrupted.',
+                            time,
+                          });
+                        }
+                        break;
+
+                      default:
+                        console.error('[HLS] Fatal unrecoverable error:', data.details);
+                        const time = video.currentTime || currentTimeRef.current || 0;
+                        setPlaybackError({
+                          message: 'Playback interrupted. Stream stalled or disconnected.',
+                          time,
+                        });
+                        break;
+                    }
+                  }
+                });
+
+                hls.loadSource(m3u8Url);
+                hls.attachMedia(video);
+                hlsRef.current = hls;
+                if (artInstance) artInstance.hls = hls;
+              } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                video.src = m3u8Url;
+              }
+            },
+          },
+          highlight: [
+            { time: 85, text: 'Intro Ends' },
+            { time: 1320, text: 'Outro Starts' },
+          ],
+        });
+
+        instanceRef.current = art;
+
+        art.on('video:volumechange', () => {
+          if (art.video) {
+            setVolume(art.video.volume);
+            setIsMuted(art.video.muted);
+            try {
+              localStorage.setItem('exotic_volume', String(art.video.volume));
+              localStorage.setItem('exotic_muted', String(art.video.muted));
+            } catch (_) {}
           }
-        },
-      },
-      highlight: [
-        { time: 85, text: 'Intro Ends' },
-        { time: 1320, text: 'Outro Starts' },
-      ],
-    });
+        });
 
-    instanceRef.current = art;
+        art.on('ready', () => {
+          if (activeSub) setCcStatus(art.subtitle?.show !== false ? 'ON' : 'OFF');
+          const updateHighlights = () => {
+            if (art.video && art.video.duration > 100) {
+              const introEnd = 85;
+              const outroStart = art.video.duration - 90;
+              art.option.highlight = [
+                { time: introEnd, text: 'Intro Ends' },
+                { time: outroStart, text: 'Outro Starts' },
+              ];
+            }
+          };
 
-    art.on('ready', () => {
-      const updateHighlights = () => {
-        if (art.video && art.video.duration > 100) {
-          const introEnd = 85;
-          const outroStart = art.video.duration - 90;
-          art.option.highlight = [
-            { time: introEnd, text: 'Intro Ends' },
-            { time: outroStart, text: 'Outro Starts' },
-          ];
-        }
-      };
+          art.on('video:loadedmetadata', updateHighlights);
+          if (art.video && art.video.duration) updateHighlights();
 
-      art.on('video:loadedmetadata', updateHighlights);
-      if (art.video && art.video.duration) updateHighlights();
+          if (autoskip && art.video && art.video.currentTime < 85) {
+            art.video.currentTime = 85;
+          }
+        });
 
-      if (autoskip && art.video && art.video.currentTime < 85) {
-        art.video.currentTime = 85;
-      }
-    });
+        art.on('video:ended', () => {
+          if (typeof onEnded === 'function') onEnded();
+        });
 
-    art.on('video:ended', () => {
-      if (typeof onEnded === 'function') onEnded();
-    });
+        art.on('video:error', () => {
+          const time = art.video?.currentTime || currentTimeRef.current || 0;
+          console.warn('[Video Error] Interrupted at', time);
+          setPlaybackError({
+            message: 'Playback interrupted. Stream timed out or network disconnected.',
+            time,
+          });
+        });
 
-    art.on('video:error', () => {
-      const time = art.video?.currentTime || currentTimeRef.current || 0;
-      console.warn('[Video Error] Interrupted at', time);
-      setPlaybackError({
-        message: 'Playback interrupted. Stream timed out or network disconnected.',
-        time,
+        art.layers.add({
+          name: 'skip-intro',
+          html: '<button style="background: rgba(255,255,255,0.9); color: #000; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 800; font-size: 11px; cursor: pointer; display: none; box-shadow: 0 4px 12px rgba(0,0,0,0.5);">Skip Intro</button>',
+          style: { position: 'absolute', bottom: '70px', right: '20px' },
+          click: function () {
+            if (art.video) art.video.currentTime = 90;
+            this.style.display = 'none';
+          },
+        });
+
+        art.layers.add({
+          name: 'skip-outro',
+          html: '<button style="background: rgba(255,255,255,0.9); color: #000; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 800; font-size: 11px; cursor: pointer; display: none; box-shadow: 0 4px 12px rgba(0,0,0,0.5);">Skip Outro</button>',
+          style: { position: 'absolute', bottom: '70px', right: '20px' },
+          click: function () {
+            if (typeof onEnded === 'function') onEnded();
+          },
+        });
+
+        art.on('video:timeupdate', () => {
+          if (!art.video) return;
+          const current = art.video.currentTime;
+          currentTimeRef.current = current;
+          const dur = art.video.duration;
+          const skipIntroBtn = art.layers['skip-intro'];
+          const skipOutroBtn = art.layers['skip-outro'];
+
+          if (current > 5 && current < 85) {
+            if (skipIntroBtn) skipIntroBtn.style.display = 'block';
+          } else {
+            if (skipIntroBtn) skipIntroBtn.style.display = 'none';
+          }
+
+          if (dur > 100 && current > dur - 90 && current < dur - 10) {
+            if (skipOutroBtn) skipOutroBtn.style.display = 'block';
+          } else {
+            if (skipOutroBtn) skipOutroBtn.style.display = 'none';
+          }
+        });
+      })
+      .catch((err) => {
+        console.error('Failed to load Artplayer/Hls:', err);
       });
-    });
-
-    art.layers.add({
-      name: 'skip-intro',
-      html: '<button style="background: rgba(255,255,255,0.9); color: #000; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 800; font-size: 11px; cursor: pointer; display: none; box-shadow: 0 4px 12px rgba(0,0,0,0.5);">Skip Intro</button>',
-      style: { position: 'absolute', bottom: '70px', right: '20px' },
-      click: function () {
-        if (art.video) art.video.currentTime = 90;
-        this.style.display = 'none';
-      },
-    });
-
-    art.layers.add({
-      name: 'skip-outro',
-      html: '<button style="background: rgba(255,255,255,0.9); color: #000; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 800; font-size: 11px; cursor: pointer; display: none; box-shadow: 0 4px 12px rgba(0,0,0,0.5);">Skip Outro</button>',
-      style: { position: 'absolute', bottom: '70px', right: '20px' },
-      click: function () {
-        if (typeof onEnded === 'function') onEnded();
-      },
-    });
-
-    art.on('video:timeupdate', () => {
-      if (!art.video) return;
-      const current = art.video.currentTime;
-      currentTimeRef.current = current;
-      const dur = art.video.duration;
-      const skipIntroBtn = art.layers['skip-intro'];
-      const skipOutroBtn = art.layers['skip-outro'];
-
-      if (current > 5 && current < 85) {
-        if (skipIntroBtn) skipIntroBtn.style.display = 'block';
-      } else {
-        if (skipIntroBtn) skipIntroBtn.style.display = 'none';
-      }
-
-      if (dur > 100 && current > dur - 90 && current < dur - 10) {
-        if (skipOutroBtn) skipOutroBtn.style.display = 'block';
-      } else {
-        if (skipOutroBtn) skipOutroBtn.style.display = 'none';
-      }
-    });
 
     return () => {
+      isCancelled = true;
       if (hlsRef.current) {
         try {
           hlsRef.current.stopLoad();
@@ -809,23 +778,37 @@ export default function VideoPlayer({
     };
   }, [activeUrl, activeSub, poster, hasDirectStream, hasIframe]);
 
+  const handleToggleDirectCaptions = useCallback(() => {
+    const art = instanceRef.current;
+    if (!art || !art.subtitle) return;
+    art.subtitle.show = !art.subtitle.show;
+    setCcStatus(art.subtitle.show ? 'ON' : 'OFF');
+  }, []);
+
   const handleCustomLoad = (e) => {
     e.preventDefault();
-    if (streamInput.trim()) {
-      if (isSafeUrl(streamInput.trim())) {
+    const cleanStream = streamInput.trim();
+    const cleanCaption = captionInput.trim();
+    setCustomNotice('');
+
+    if (cleanStream) {
+      if (isSafeUrl(cleanStream)) {
         setActiveIframe('');
-        setActiveUrl(streamInput.trim());
+        setActiveUrl(cleanStream);
         setPlaybackError(null);
       } else {
-        alert('Invalid stream URL. Only secure HTTP/HTTPS streams are permitted.');
+        setCustomNotice('Invalid stream URL. Only HTTP/HTTPS streams are permitted.');
         return;
       }
     }
-    if (captionInput.trim()) {
-      if (isSafeUrl(captionInput.trim())) {
-        setActiveSub(captionInput.trim());
+    if (cleanCaption) {
+      if (isSafeUrl(cleanCaption)) {
+        setActiveSub(cleanCaption);
+        if (!cleanStream && hasIframe) {
+          setCustomNotice('External .vtt files work with custom .m3u8/.mp4 streams. For this player, use the CC or Settings button inside the bottom-right of the video.');
+        }
       } else {
-        alert('Invalid subtitle URL. Only secure HTTP/HTTPS subtitles are permitted.');
+        setCustomNotice('Invalid subtitle URL. Only HTTP/HTTPS subtitles are permitted.');
         return;
       }
     }
@@ -840,18 +823,44 @@ export default function VideoPlayer({
             <img src="/logo.jpg" alt="" className="w-3.5 h-3.5 rounded-full object-cover" />
             EXOTICHUB
           </span>
-          <span className="text-zinc-300 font-semibold truncate max-w-[180px] sm:max-w-[420px]">
+          <span className="text-zinc-300 font-semibold truncate max-w-[160px] sm:max-w-[360px]">
             {animeName} — {episodeTitle}
           </span>
         </div>
 
-        <div className="flex items-center gap-2 flex-shrink-0">
+        <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
           {serverLabel && (
-            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-300 font-bold text-[11px] border border-zinc-800">
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-300 font-bold text-[11px] border border-zinc-800">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
               <span>{serverLabel}</span>
             </span>
           )}
+
+          {/* Persistent Volume Control (always accessible without covering player CC/volume controls) */}
+          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-800">
+            <button
+              type="button"
+              onClick={toggleMute}
+              title={isMuted || volume === 0 ? 'Unmute (M)' : 'Mute (M)'}
+              className="text-zinc-300 hover:text-white transition cursor-pointer"
+            >
+              {isMuted || volume === 0 ? (
+                <VolumeX className="w-3.5 h-3.5 text-red-400" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={isMuted ? 0 : volume}
+              onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
+              className="w-14 sm:w-20 h-1 bg-zinc-700 rounded-lg accent-white cursor-pointer"
+              aria-label="Master Volume"
+            />
+          </div>
 
           {onDownload && (
             <button
@@ -888,16 +897,21 @@ export default function VideoPlayer({
             </button>
           )}
 
-          {activeSub && (
-            <span className="text-xs px-2 py-0.5 rounded-full bg-zinc-900 text-zinc-200 font-semibold border border-zinc-700">
+          {activeSub && !hasIframe && (
+            <button
+              type="button"
+              onClick={handleToggleDirectCaptions}
+              title="Toggle custom subtitles"
+              className="text-xs px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-200 font-semibold border border-zinc-700 cursor-pointer"
+            >
               CC: {ccStatus}
-            </span>
+            </button>
           )}
 
           <button
             type="button"
             onClick={handleToggleFullscreen}
-            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+            title={isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'}
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border border-zinc-700 font-bold text-[11px] transition active:scale-95 cursor-pointer"
           >
             {isFullscreen ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
@@ -910,8 +924,6 @@ export default function VideoPlayer({
       <div
         ref={containerRef}
         onPointerDown={recordPlayerInteraction}
-        onMouseMove={handleUserActivity}
-        onTouchStart={handleUserActivity}
         className="relative w-full aspect-video bg-black group overflow-hidden select-none"
       >
         {/* Floating Auto-Switch Notice Toast */}
@@ -924,10 +936,9 @@ export default function VideoPlayer({
         {hasIframe ? (
           <>
             {/*
-              HIGH-SPEED INTERACTIVE STREAM WITH AD SHIELD:
-              The active iframe has pointer-events-auto so direct user clicks instantly grant
-              browser media activation, eliminating startup delay (<500ms) across all devices.
-              Unauthorized popups & redirects remain neutralized by top-level antiRedirect traps.
+              HIGH-SPEED INTERACTIVE STREAM WITH UNOBSTRUCTED NATIVE PLAYER CONTROLS:
+              The active iframe receives direct pointer events (including CC captions, subtitle settings,
+              quality, speed, volume, and seek) while top-level antiRedirect.js neutralizes ad popups.
             */}
             <iframe
               ref={iframeRef}
@@ -943,8 +954,8 @@ export default function VideoPlayer({
               onLoad={handleIframeLoad}
             />
 
-            {/* Standby Pre-warmed Iframe: Keeps connection hot & pre-buffers next episode */}
-            {standbyIframe && (
+            {/* Deferred Standby Iframe: Pre-buffers next episode only after current stream is playing smoothly */}
+            {standbyIframe && standbyReady && (
               <iframe
                 ref={standbyIframeRef}
                 key={standbyIframe}
@@ -953,11 +964,11 @@ export default function VideoPlayer({
                 className="absolute inset-0 w-full h-full border-0 pointer-events-none select-none opacity-0 -z-10"
                 tabIndex="-1"
                 aria-hidden="true"
-                loading="eager"
+                loading="lazy"
               />
             )}
 
-            {/* Ad-Free Direct Play Overlay before playback starts */}
+            {/* Ad-Free Direct Play Overlay when autoplay is disabled */}
             {!iframeStarted && (
               <div
                 className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center select-none cursor-pointer"
@@ -990,8 +1001,8 @@ export default function VideoPlayer({
               </div>
             )}
 
-            {/* Top-Right Quick Over-Video Actions on Hover */}
-            <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-auto">
+            {/* Top-Right Quick Over-Video Actions on Hover (no pointer capture when hidden) */}
+            <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none group-hover:pointer-events-auto">
               {onDownload && (
                 <button
                   type="button"
@@ -1030,174 +1041,6 @@ export default function VideoPlayer({
               >
                 {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
               </button>
-            </div>
-
-            {/*
-              NATIVE EXOTICHUB CONTROLS BAR:
-              Rendered on ExoticHub's DOM layer so third-party ad scripts are 100% neutralized.
-              Offers Play/Pause, -10s/+10s, smooth scrubber, volume, skip intro, and fullscreen.
-            */}
-            <div
-              data-controls="true"
-              className={`absolute bottom-0 inset-x-0 z-20 pointer-events-auto bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-4 py-2 sm:py-3 pt-6 sm:pt-8 transition-all duration-300 ${
-                isControlsVisible || !iframePlaying
-                  ? 'opacity-100 translate-y-0'
-                  : 'opacity-0 translate-y-2 pointer-events-none'
-              }`}
-              onMouseEnter={() => setIsControlsVisible(true)}
-              onMouseMove={handleUserActivity}
-            >
-              {/* Progress Scrubber Bar */}
-              <div className="relative group/seek w-full h-4 flex items-center cursor-pointer mb-2">
-                <div className="w-full h-1 group-hover/seek:h-1.5 bg-white/25 rounded-full overflow-hidden transition-all duration-150 relative">
-                  <div
-                    className="h-full bg-white transition-[width] duration-100 rounded-full"
-                    style={{
-                      width: `${duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%`,
-                    }}
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={duration || 100}
-                  step="any"
-                  value={currentTime}
-                  onMouseDown={() => {
-                    isDraggingSeekRef.current = true;
-                  }}
-                  onTouchStart={() => {
-                    isDraggingSeekRef.current = true;
-                  }}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    setCurrentTime(val);
-                    currentTimeRef.current = val;
-                  }}
-                  onMouseUp={(e) => {
-                    isDraggingSeekRef.current = false;
-                    handleSeekTo(parseFloat(e.target.value));
-                  }}
-                  onTouchEnd={(e) => {
-                    isDraggingSeekRef.current = false;
-                    handleSeekTo(parseFloat(e.target.value));
-                  }}
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                  aria-label="Seek video"
-                />
-              </div>
-
-              {/* Control Buttons Row */}
-              <div className="flex items-center justify-between gap-2 text-white">
-                <div className="flex items-center gap-1 sm:gap-2">
-                  {/* Play / Pause Toggle */}
-                  <button
-                    type="button"
-                    onClick={togglePlayPause}
-                    className="p-1 sm:p-1.5 rounded-lg text-white hover:bg-white/20 transition active:scale-95 cursor-pointer"
-                    title={iframePlaying ? 'Pause (Space / K)' : 'Play (Space / K)'}
-                  >
-                    {iframePlaying ? (
-                      <Pause className="w-4 h-4 sm:w-5 sm:h-5 fill-current" />
-                    ) : (
-                      <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-current translate-x-0.5" />
-                    )}
-                  </button>
-
-                  {/* Seek -10s */}
-                  <button
-                    type="button"
-                    onClick={() => handleSeekRelative(-10)}
-                    className="p-1 sm:p-1.5 rounded-lg text-white hover:bg-white/20 transition active:scale-95 cursor-pointer"
-                    title="Back 10s (← / J)"
-                  >
-                    <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
-                  </button>
-
-                  {/* Seek +10s */}
-                  <button
-                    type="button"
-                    onClick={() => handleSeekRelative(10)}
-                    className="p-1 sm:p-1.5 rounded-lg text-white hover:bg-white/20 transition active:scale-95 cursor-pointer"
-                    title="Forward 10s (→ / L)"
-                  >
-                    <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
-                  </button>
-
-                  {/* Volume Control Group */}
-                  <div className="flex items-center gap-1 group/vol ml-1">
-                    <button
-                      type="button"
-                      onClick={toggleMute}
-                      className="p-1 sm:p-1.5 rounded-lg text-white hover:bg-white/20 transition active:scale-95 cursor-pointer"
-                      title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
-                    >
-                      {isMuted || volume === 0 ? (
-                        <VolumeX className="w-4 h-4 sm:w-5 sm:h-5" />
-                      ) : (
-                        <Volume2 className="w-4 h-4 sm:w-5 sm:h-5" />
-                      )}
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={isMuted ? 0 : volume}
-                      onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
-                      className="w-12 sm:w-16 h-1 bg-white/30 rounded-lg accent-white cursor-pointer"
-                      aria-label="Volume slider"
-                    />
-                  </div>
-
-                  {/* Time Display */}
-                  <span className="text-[11px] sm:text-xs font-semibold text-zinc-300 select-none tabular-nums ml-1">
-                    {formatPlaybackTime(currentTime)}
-                    <span className="text-zinc-500 mx-1">/</span>
-                    {formatPlaybackTime(duration)}
-                  </span>
-                </div>
-
-                {/* Right Action Buttons */}
-                <div className="flex items-center gap-1.5 sm:gap-2">
-                  {/* Skip Intro Button (Appears during intro interval) */}
-                  {currentTime >= 5 && currentTime <= 85 && (
-                    <button
-                      type="button"
-                      onClick={handleSkipIntro}
-                      className="px-2 sm:px-2.5 py-1 rounded-lg bg-white text-black font-extrabold text-[10px] sm:text-[11px] shadow-lg hover:bg-zinc-200 transition active:scale-95 flex items-center gap-1 cursor-pointer"
-                    >
-                      <RotateCw className="w-3 h-3" />
-                      <span>Skip Intro</span>
-                    </button>
-                  )}
-
-                  {/* Auto-Switch Server Quick Pill */}
-                  {onNextServer && (
-                    <button
-                      type="button"
-                      onClick={onNextServer}
-                      className="hidden sm:inline-flex px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-[11px] border border-white/20 transition active:scale-95 cursor-pointer"
-                    >
-                      Next Server
-                    </button>
-                  )}
-
-                  {/* Fullscreen Toggle */}
-                  <button
-                    type="button"
-                    onClick={handleToggleFullscreen}
-                    className="p-1 sm:p-1.5 rounded-lg text-white hover:bg-white/20 transition active:scale-95 cursor-pointer"
-                    title={isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'}
-                  >
-                    {isFullscreen ? (
-                      <Minimize2 className="w-4 h-4 sm:w-5 sm:h-5" />
-                    ) : (
-                      <Maximize2 className="w-4 h-4 sm:w-5 sm:h-5" />
-                    )}
-                  </button>
-                </div>
-              </div>
             </div>
           </>
         ) : hasDirectStream ? (
@@ -1287,28 +1130,33 @@ export default function VideoPlayer({
       {/* Stream & Caption Input Bar */}
       <form
         onSubmit={handleCustomLoad}
-        className="flex flex-wrap items-center gap-2 p-3 bg-[#0e0e0e] border-t border-zinc-800"
+        className="space-y-2 p-3 bg-[#0e0e0e] border-t border-zinc-800"
       >
-        <input
-          type="text"
-          value={streamInput}
-          onChange={(e) => setStreamInput(e.target.value)}
-          placeholder="Paste custom .m3u8 stream or MP4 URL..."
-          className="flex-1 min-w-[180px] bg-[#141414] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
-        />
-        <input
-          type="text"
-          value={captionInput}
-          onChange={(e) => setCaptionInput(e.target.value)}
-          placeholder="Optional: Subtitle .vtt URL..."
-          className="flex-1 min-w-[150px] bg-[#141414] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
-        />
-        <button
-          type="submit"
-          className="px-4 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black font-extrabold text-xs transition duration-200 shadow-md shadow-white/5 cursor-pointer"
-        >
-          Load Stream
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={streamInput}
+            onChange={(e) => setStreamInput(e.target.value)}
+            placeholder="Paste custom .m3u8 stream or MP4 URL..."
+            className="flex-1 min-w-[180px] bg-[#141414] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
+          />
+          <input
+            type="text"
+            value={captionInput}
+            onChange={(e) => setCaptionInput(e.target.value)}
+            placeholder="Optional: Subtitle .vtt URL..."
+            className="flex-1 min-w-[150px] bg-[#141414] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
+          />
+          <button
+            type="submit"
+            className="px-4 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black font-extrabold text-xs transition duration-200 shadow-md shadow-white/5 cursor-pointer"
+          >
+            Load Stream
+          </button>
+        </div>
+        {customNotice && (
+          <p className="text-[11px] text-zinc-400 font-medium">{customNotice}</p>
+        )}
       </form>
     </div>
   );

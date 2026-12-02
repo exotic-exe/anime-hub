@@ -30,9 +30,8 @@ export default function Details() {
         );
 
         // Speculatively pre-warm stream connection & cache for instant playback start
-        const saved = getAnimeHistory(id);
-        const targetEp = saved?.episode > 0 ? saved.episode : 1;
-        prewarmAnimeStream(id, targetEp);
+        prewarmAnimeStream();
+        import('./Watch').catch(() => {});
       } catch (err) {
         console.error('Failed to load anime details', err);
       } finally {

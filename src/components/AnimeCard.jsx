@@ -13,9 +13,10 @@ export default function AnimeCard({ anime }) {
   const genres = anime.genres?.slice(0, 2) || [];
 
   const handleWarm = () => {
-    if (anime.id) {
-      prewarmAnimeStream(anime.id, 1);
-    }
+    prewarmAnimeStream();
+    // Speculatively preload the route chunks for instant 0ms navigation
+    import('../pages/Details').catch(() => {});
+    import('../pages/Watch').catch(() => {});
   };
 
   return (
